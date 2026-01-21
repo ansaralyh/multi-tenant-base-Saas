@@ -13,7 +13,7 @@ const swaggerOptions = {
             },
         ],
     },
-    apis: ['./index.js'], // Files containing annotations
+    apis: ['./swagger/docs/**/*.js'], // Files containing Swagger annotations
 };
 
 module.exports = swaggerOptions;

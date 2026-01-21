@@ -1,77 +1,119 @@
-const { query, pool } = require('../config/db');
+const { Tenant, createUserModel } = require('../models');
+const { sequelize } = require('../config/sequelize');
 const { v4: uuidv4 } = require('uuid');
 
+/**
+ * Create a new tenant with its own schema
+ * @param {string} name - Tenant name
+ * @returns {Promise<Object>} Created tenant
+ */
 const createTenant = async (name) => {
     const schemaName = `tenant_${uuidv4().replace(/-/g, '_')}`;
-
-    const client = await pool.connect();
+    const transaction = await sequelize.transaction();
 
     try {
-        await client.query('BEGIN');
-
         // 1. Create entry in public.tenants
-        const res = await client.query(
-            'INSERT INTO tenants (name, schema_name) VALUES ($1, $2) RETURNING *',
-            [name, schemaName]
+        const tenant = await Tenant.create(
+            {
+                name,
+                schema_name: schemaName
+            },
+            { transaction }
         );
-        const tenant = res.rows[0];
 
-        // 2. Create Schema
-        await client.query(`CREATE SCHEMA IF NOT EXISTS ${schemaName}`);
+        // 2. Create Schema using raw query (Sequelize doesn't support CREATE SCHEMA directly)
+        await sequelize.query(`CREATE SCHEMA IF NOT EXISTS ${schemaName}`, {
+            transaction
+        });
 
-        // 3. Create Tables in new Schema (e.g. users)
-        await client.query(`
-      CREATE TABLE IF NOT EXISTS ${schemaName}.users (
-        id SERIAL PRIMARY KEY,
-        email VARCHAR(255) UNIQUE NOT NULL,
-        password VARCHAR(255), -- invited users might set this later
-        role VARCHAR(50) DEFAULT 'user',
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      )
-    `);
+        // 3. Create User table in the tenant schema (using raw SQL for schema-specific table)
+        // Note: Sequelize sync doesn't work well with custom schemas, so we use raw SQL
+        await sequelize.query(`
+            CREATE TABLE IF NOT EXISTS ${schemaName}.users (
+                id SERIAL PRIMARY KEY,
+                email VARCHAR(255) UNIQUE NOT NULL,
+                password VARCHAR(255),
+                role VARCHAR(50) DEFAULT 'user',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+        `, { transaction });
 
-        await client.query('COMMIT');
+        await transaction.commit();
         console.log(`✅ Tenant ${name} created with schema ${schemaName}`);
-        return tenant;
+        
+        return tenant.toJSON();
     } catch (err) {
-        await client.query('ROLLBACK');
+        await transaction.rollback();
         console.error('❌ Error creating tenant:', err);
         throw err;
-    } finally {
-        client.release();
     }
 };
 
+/**
+ * Invite a user to a tenant
+ * Creates tenant if it doesn't exist
+ * @param {string} email - User email
+ * @param {string} tenantName - Tenant name
+ * @returns {Promise<Object>} Created user
+ */
 const inviteUser = async (email, tenantName) => {
-    // Simple logic: If tenant exists, add user. If not, create tenant first.
-    // In a real app, you might want to separate these steps.
-
-    let tenantRes = await query('SELECT * FROM tenants WHERE name = $1', [tenantName]);
-    let tenant = tenantRes.rows[0];
+    // Find or create tenant
+    let tenant = await Tenant.findOne({
+        where: { name: tenantName }
+    });
 
     if (!tenant) {
         console.log(`Tenant ${tenantName} not found, creating new...`);
-        tenant = await createTenant(tenantName);
+        await createTenant(tenantName);
+        // Fetch the newly created tenant
+        tenant = await Tenant.findOne({
+            where: { name: tenantName }
+        });
     }
 
     const schemaName = tenant.schema_name;
-
+    
     try {
-        const res = await query(
-            `INSERT INTO ${schemaName}.users (email, role) VALUES ($1, $2) RETURNING *`,
-            [email, 'admin'] // First user is admin
-        );
+        // Ensure the User table exists in the tenant schema (using raw SQL for schema-specific table)
+        await sequelize.query(`
+            CREATE TABLE IF NOT EXISTS ${schemaName}.users (
+                id SERIAL PRIMARY KEY,
+                email VARCHAR(255) UNIQUE NOT NULL,
+                password VARCHAR(255),
+                role VARCHAR(50) DEFAULT 'user',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+        `);
+
+        // Get User model for this tenant schema
+        const User = createUserModel(schemaName);
+
+        // Create user in tenant schema
+        const user = await User.create({
+            email,
+            role: 'admin' // First user is admin
+        });
+
         console.log(`✅ User ${email} invited to ${tenantName} (${schemaName})`);
-        return res.rows[0];
+        return user.toJSON();
     } catch (err) {
         console.error(`❌ Error inviting user to ${schemaName}:`, err);
         throw err;
     }
 };
 
+/**
+ * Get all tenants
+ * @returns {Promise<Array>} List of all tenants
+ */
 const getAllTenants = async () => {
-    const res = await query('SELECT * FROM tenants ORDER BY created_at DESC');
-    return res.rows;
+    const tenants = await Tenant.findAll({
+        order: [['created_at', 'DESC']]
+    });
+
+    return tenants.map(tenant => tenant.toJSON());
 };
 
 module.exports = {
